@@ -23,7 +23,7 @@ ENV_FILE = BASE_DIR / 'careers_portal' / '.env'
 if ENV_FILE.exists():
     config = Config(RepositoryEnv(str(ENV_FILE)))
 else:
-    config = Config()
+    config = Config(RepositoryEnv('/dev/null'))
 
 # Security settings
 SECRET_KEY = config('SECRET_KEY')
