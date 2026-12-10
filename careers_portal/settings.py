@@ -16,10 +16,14 @@ import cloudinary
 # Build paths inside the project
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Explicitly load environment variables from careers_portal/.env
+# Load local .env file when it exists.
+# Render uses dashboard environment variables instead.
 ENV_FILE = BASE_DIR / 'careers_portal' / '.env'
-config = Config(RepositoryEnv(str(ENV_FILE)))
 
+if ENV_FILE.exists():
+    config = Config(RepositoryEnv(str(ENV_FILE)))
+else:
+    config = Config()
 
 # Security settings
 SECRET_KEY = config('SECRET_KEY')
