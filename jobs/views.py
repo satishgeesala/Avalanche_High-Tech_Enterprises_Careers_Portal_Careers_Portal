@@ -1,19 +1,38 @@
-
 import os
 import time
+import uuid
+import logging
 import requests
+import razorpay
 import cloudinary.utils
+import json
 
+from django.conf import settings
 from django.shortcuts import render, get_object_or_404, redirect
 from django.utils import timezone
 from django.core.paginator import Paginator
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
 from django.urls import reverse
 from django.core.exceptions import PermissionDenied
 from django.contrib.admin.views.decorators import staff_member_required
 from django.views.decorators.clickjacking import xframe_options_sameorigin
+from django.views.decorators.http import require_POST
+from django.contrib.auth.decorators import login_required
+from django.db import IntegrityError, transaction
+from django.views.decorators.csrf import csrf_exempt
 
-from .models import Job, Application
+from .models import (
+    Job,
+    Application,
+    WebhookEvent,
+    Payment,
+    JobCreditBalance,
+)
+
+from .pricing import PRICING_PLANS, calculate_price
+from .payment_emails import schedule_payment_documents
+
+logger = logging.getLogger(__name__)
 
 
 def home(request):
@@ -95,14 +114,12 @@ def apply_job(request, slug):
         resume = request.FILES.get('resume')
         cover_letter = request.POST.get('cover_letter')
 
-        # Validate required fields
         if not full_name or not email or not phone:
             return render(request, 'jobs/apply_job.html', {
                 'job': job,
                 'error': 'Please fill in all required fields.'
             })
 
-        # Prevent duplicate applications
         if Application.objects.filter(
             job=job,
             email=email
@@ -112,7 +129,6 @@ def apply_job(request, slug):
                 'error': 'You have already applied for this job.'
             })
 
-        # Validate resume
         if not resume:
             return render(request, 'jobs/apply_job.html', {
                 'job': job,
@@ -134,7 +150,6 @@ def apply_job(request, slug):
                 'error': 'Resume size must be below 5 MB.'
             })
 
-        # Save application
         Application.objects.create(
             job=job,
             full_name=full_name,
@@ -163,7 +178,6 @@ def download_resume(request, application_id):
         id=application_id
     )
 
-    # Check application viewing permission
     if not request.user.has_perm('jobs.view_application'):
         raise PermissionDenied
 
@@ -172,7 +186,6 @@ def download_resume(request, application_id):
 
     public_id = application.resume.name
 
-    # Generate temporary authenticated Cloudinary URL
     resume_url = cloudinary.utils.private_download_url(
         public_id,
         None,
@@ -183,7 +196,6 @@ def download_resume(request, application_id):
     )
 
     try:
-        # Retrieve PDF from Cloudinary
         cloudinary_response = requests.get(
             resume_url,
             timeout=30
@@ -193,7 +205,6 @@ def download_resume(request, application_id):
         pdf_content = cloudinary_response.content
         cloudinary_response.close()
 
-        # Display PDF directly in browser
         response = HttpResponse(
             pdf_content,
             content_type='application/pdf'
@@ -227,3 +238,482 @@ Sitemap: {sitemap_url}
 """
 
     return HttpResponse(content, content_type="text/plain")
+
+
+def payment_plans(request):
+    return render(request, 'jobs/payment.html', {
+        'plans': PRICING_PLANS,
+    })
+
+
+@login_required
+@require_POST
+def create_razorpay_order(request):
+    try:
+        plan_id = request.POST.get('plan_id')
+
+        if plan_id not in PRICING_PLANS:
+            return JsonResponse(
+                {'error': 'Invalid pricing plan selected.'},
+                status=400
+            )
+
+        pricing = calculate_price(plan_id)
+        amount = int(pricing['total_price'] * 100)
+
+        if not settings.RAZORPAY_KEY_ID or not settings.RAZORPAY_KEY_SECRET:
+            return JsonResponse(
+                {'error': 'Payment gateway is not configured yet.'},
+                status=503
+            )
+
+        client = razorpay.Client(
+            auth=(
+                settings.RAZORPAY_KEY_ID,
+                settings.RAZORPAY_KEY_SECRET
+            )
+        )
+
+        receipt = f"job_{plan_id}_{uuid.uuid4().hex[:12]}"
+
+        order = client.order.create({
+            'amount': amount,
+            'currency': 'INR',
+            'receipt': receipt,
+            'notes': {
+                'plan_id': plan_id,
+                'plan_name': pricing['plan_name'],
+                'job_credits': str(pricing['job_credits']),
+                'base_price': str(pricing['base_price']),
+                'gst_amount': str(pricing['gst_amount']),
+            }
+        })
+
+        Payment.objects.create(
+            user=request.user,
+            plan_id=plan_id,
+            plan_name=pricing['plan_name'],
+            job_credits=pricing['job_credits'],
+            razorpay_order_id=order['id'],
+            amount=order['amount'],
+            currency=order['currency'],
+            status='created'
+        )
+
+        return JsonResponse({
+            'order_id': order['id'],
+            'amount': order['amount'],
+            'currency': order['currency'],
+            'key_id': settings.RAZORPAY_KEY_ID,
+            'plan_name': pricing['plan_name'],
+            'base_price': str(pricing['base_price']),
+            'gst_amount': str(pricing['gst_amount']),
+            'total_price': str(pricing['total_price']),
+            'job_credits': pricing['job_credits'],
+        })
+
+    except Exception:
+        logger.exception("Razorpay order creation failed")
+
+        return JsonResponse(
+            {
+                'error': 'Unable to create payment order. Please try again.'
+            },
+            status=500
+        )
+
+
+@login_required
+@require_POST
+def verify_razorpay_payment(request):
+    try:
+        order_id = request.POST.get('razorpay_order_id')
+        payment_id = request.POST.get('razorpay_payment_id')
+        signature = request.POST.get('razorpay_signature')
+
+        if not all([order_id, payment_id, signature]):
+            return JsonResponse(
+                {'error': 'Missing payment verification details.'},
+                status=400
+            )
+
+        if not settings.RAZORPAY_KEY_ID or not settings.RAZORPAY_KEY_SECRET:
+            return JsonResponse(
+                {'error': 'Payment gateway is not configured.'},
+                status=503
+            )
+
+        try:
+            payment_record = Payment.objects.get(
+                razorpay_order_id=order_id,
+                user=request.user
+            )
+        except Payment.DoesNotExist:
+            return JsonResponse(
+                {'error': 'Payment order not found.'},
+                status=404
+            )
+
+        if (
+            payment_record.razorpay_payment_id
+            and payment_record.razorpay_payment_id != payment_id
+        ):
+            return JsonResponse(
+                {'error': 'A different payment is already linked to this order.'},
+                status=409
+            )
+
+        client = razorpay.Client(
+            auth=(
+                settings.RAZORPAY_KEY_ID,
+                settings.RAZORPAY_KEY_SECRET
+            )
+        )
+
+        client.utility.verify_payment_signature({
+            'razorpay_order_id': order_id,
+            'razorpay_payment_id': payment_id,
+            'razorpay_signature': signature,
+        })
+
+        razorpay_payment = client.payment.fetch(payment_id)
+
+        if razorpay_payment.get('order_id') != order_id:
+            return JsonResponse(
+                {'error': 'Payment does not match the selected order.'},
+                status=400
+            )
+
+        if (
+            razorpay_payment.get('amount') != payment_record.amount
+            or razorpay_payment.get('currency') != payment_record.currency
+        ):
+            return JsonResponse(
+                {'error': 'Payment amount or currency does not match the order.'},
+                status=400
+            )
+
+        razorpay_status = razorpay_payment.get('status')
+
+        if razorpay_status in ['created', 'pending', 'failed']:
+            with transaction.atomic():
+                payment_record = Payment.objects.select_for_update().get(
+                    pk=payment_record.pk
+                )
+
+                if payment_record.status not in ['captured', 'refunded']:
+                    payment_record.status = (
+                        'failed' if razorpay_status == 'failed'
+                        else 'created'
+                    )
+
+                    if razorpay_status == 'failed':
+                        payment_record.failure_reason = (
+                            razorpay_payment.get('error_description')
+                            or razorpay_payment.get('error_reason')
+                            or 'Payment failed.'
+                        )
+
+                payment_record.razorpay_payment_id = payment_id
+                payment_record.payment_details = {
+                    'method': razorpay_payment.get('method', ''),
+                    'status': razorpay_status,
+                }
+
+                payment_record.save()
+
+            return JsonResponse(
+                {
+                    'success': False,
+                    'payment_status': razorpay_status,
+                    'message': 'Payment is not yet captured or has failed.'
+                },
+                status=409
+            )
+
+        if razorpay_status not in ['authorized', 'captured']:
+            return JsonResponse(
+                {
+                    'success': False,
+                    'payment_status': razorpay_status,
+                    'message': 'Payment status requires further verification.'
+                },
+                status=409
+            )
+
+        with transaction.atomic():
+            payment_record = Payment.objects.select_for_update().get(
+                pk=payment_record.pk
+            )
+
+            if (
+                payment_record.razorpay_payment_id
+                and payment_record.razorpay_payment_id != payment_id
+            ):
+                return JsonResponse(
+                    {'error': 'A different payment is already linked to this order.'},
+                    status=409
+                )
+
+            payment_record.razorpay_payment_id = payment_id
+
+            # Never downgrade a captured or refunded payment.
+            if payment_record.status not in ['captured', 'refunded']:
+                payment_record.status = razorpay_status
+
+            payment_record.payment_details = {
+                'method': razorpay_payment.get('method', ''),
+                'status': razorpay_status,
+            }
+
+            payment_record.save()
+            if razorpay_status == 'captured':
+                schedule_payment_documents(payment_record.pk)
+
+        return JsonResponse({
+            'success': True,
+            'payment_status': razorpay_status,
+            'message': 'Payment details verified and recorded successfully.'
+        })
+
+    except razorpay.errors.SignatureVerificationError:
+        return JsonResponse(
+            {'success': False, 'error': 'Invalid payment signature.'},
+            status=400
+        )
+
+    except Exception:
+        logger.exception("Razorpay payment verification failed")
+        return JsonResponse(
+            {'error': 'Unable to verify payment. Please try again.'},
+            status=500
+        )
+
+
+
+@csrf_exempt
+@require_POST
+def razorpay_webhook(request):
+    webhook_secret = settings.RAZORPAY_WEBHOOK_SECRET
+
+    if not webhook_secret:
+        return JsonResponse(
+            {'error': 'Webhook is not configured.'},
+            status=503
+        )
+
+    signature = request.headers.get('X-Razorpay-Signature')
+    event_id = request.headers.get('X-Razorpay-Event-Id')
+
+    if not signature:
+        return JsonResponse(
+            {'error': 'Missing webhook signature.'},
+            status=400
+        )
+
+    if not event_id:
+        return JsonResponse(
+            {'error': 'Missing webhook event ID.'},
+            status=400
+        )
+
+    try:
+        client = razorpay.Client(
+            auth=(
+                settings.RAZORPAY_KEY_ID,
+                settings.RAZORPAY_KEY_SECRET
+            )
+        )
+
+        client.utility.verify_webhook_signature(
+            request.body.decode('utf-8'),
+            signature,
+            webhook_secret
+        )
+
+    except razorpay.errors.SignatureVerificationError:
+        return JsonResponse(
+            {'error': 'Invalid webhook signature.'},
+            status=400
+        )
+
+    except Exception:
+        logger.exception("Razorpay webhook verification failed")
+        return JsonResponse(
+            {'error': 'Unable to verify webhook.'},
+            status=500
+        )
+
+    try:
+        payload = json.loads(request.body)
+        event_type = payload.get('event', 'unknown')
+
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JsonResponse(
+            {'error': 'Invalid webhook payload.'},
+            status=400
+        )
+
+    payment_entity = (
+        payload.get('payload', {})
+        .get('payment', {})
+        .get('entity', {})
+    )
+
+    order_entity = (
+        payload.get('payload', {})
+        .get('order', {})
+        .get('entity', {})
+    )
+
+    payment_id = payment_entity.get('id')
+    order_id = payment_entity.get('order_id') or order_entity.get('id')
+
+    try:
+        with transaction.atomic():
+
+            webhook_event = WebhookEvent.objects.create(
+                event_id=event_id,
+                event_type=event_type,
+                payload=payload
+            )
+
+            if event_type in [
+                'payment.captured',
+                'payment.failed',
+                'payment.refunded',
+                'order.paid'
+            ]:
+                if not order_id or not payment_id:
+                    raise ValueError('Missing payment or order ID.')
+
+                payment_record = Payment.objects.select_for_update().get(
+                    razorpay_order_id=order_id
+                )
+
+                if (
+                    payment_record.razorpay_payment_id
+                    and payment_record.razorpay_payment_id != payment_id
+                ):
+                    raise ValueError(
+                        'Payment ID does not match the existing record.'
+                    )
+
+                if payment_entity.get('amount') != payment_record.amount:
+                    raise ValueError(
+                        'Payment amount does not match the order.'
+                    )
+
+                if payment_entity.get('currency') != payment_record.currency:
+                    raise ValueError(
+                        'Payment currency does not match the order.'
+                    )
+
+                if event_type == 'order.paid':
+                    if (
+                        order_entity.get('status') != 'paid'
+                        or payment_entity.get('status') != 'captured'
+                    ):
+                        raise ValueError(
+                            'Order or payment is not confirmed as paid.'
+                        )
+
+                payment_record.razorpay_payment_id = payment_id
+
+                if event_type in ['payment.captured', 'order.paid']:
+
+                    # Never change a refunded payment back to captured.
+                    if payment_record.status != 'refunded':
+                        payment_record.status = 'captured'
+                        payment_record.failure_reason = ''
+
+                        # Award credits only once after payment confirmation.
+                        if not payment_record.credits_awarded:
+                            credit_balance, created = (
+                                JobCreditBalance.objects.get_or_create(
+                                    user=payment_record.user
+                                )
+                            )
+
+                            credit_balance = (
+                                JobCreditBalance.objects.select_for_update().get(
+                                    pk=credit_balance.pk
+                                )
+                            )
+
+                            credit_balance.available_credits += (
+                                payment_record.job_credits
+                            )
+
+                            credit_balance.save(update_fields=[
+                                'available_credits',
+                                'updated_at'
+                            ])
+
+                            payment_record.credits_awarded = True
+
+                elif event_type == 'payment.failed':
+
+                    # Never downgrade a captured or refunded payment.
+                    if payment_record.status not in [
+                        'captured',
+                        'refunded'
+                    ]:
+                        payment_record.status = 'failed'
+                        payment_record.failure_reason = (
+                            payment_entity.get('error_description')
+                            or payment_entity.get('error_reason')
+                            or 'Payment failed.'
+                        )
+
+                elif event_type == 'payment.refunded':
+
+                    if payment_record.status == 'captured':
+                        payment_record.status = 'refunded'
+                        payment_record.failure_reason = ''
+
+                payment_record.payment_details = {
+                    'method': payment_entity.get('method', ''),
+                    'status': payment_entity.get('status', ''),
+                }
+
+                payment_record.save()
+
+                if event_type in ['payment.captured', 'order.paid']:
+                    if payment_record.status == 'captured':
+                        schedule_payment_documents(payment_record.pk)
+
+            webhook_event.processed = True
+            webhook_event.save(update_fields=['processed'])
+
+    except IntegrityError:
+        return JsonResponse({
+            'success': True,
+            'message': 'Webhook event already received.'
+        })
+
+    except Payment.DoesNotExist:
+        logger.warning("Webhook received for an unknown payment order.")
+        return JsonResponse(
+            {'error': 'Payment order not found.'},
+            status=404
+        )
+
+    except ValueError as error:
+        logger.warning("Invalid Razorpay webhook event: %s", error)
+        return JsonResponse(
+            {'error': 'Webhook payment details are invalid.'},
+            status=400
+        )
+
+    except Exception:
+        logger.exception("Razorpay webhook processing failed")
+        return JsonResponse(
+            {'error': 'Unable to process webhook.'},
+            status=500
+        )
+
+    return JsonResponse({
+        'success': True,
+        'message': 'Webhook event processed successfully.'
+    })
