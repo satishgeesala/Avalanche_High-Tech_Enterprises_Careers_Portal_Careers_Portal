@@ -12,7 +12,6 @@ import dj_database_url
 import cloudinary
 
 
-
 # Build paths inside the project
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -61,6 +60,7 @@ INSTALLED_APPS = [
     'django.contrib.sitemaps',
     'cloudinary_storage',
     'cloudinary',
+    'anymail',
     'jobs',
 ]
 
@@ -204,19 +204,35 @@ RAZORPAY_WEBHOOK_SECRET = config(
 
 
 # Gmail SMTP configuration
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-EMAIL_HOST = 'smtp.gmail.com'
-EMAIL_PORT = 587
-EMAIL_USE_TLS = True
+# Email configuration
 
-EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
-EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
+if os.getenv('RENDER'):
+    # Production: Resend API (HTTPS)
+    EMAIL_BACKEND = 'anymail.backends.resend.EmailBackend'
 
+    ANYMAIL = {
+        'RESEND_API_KEY': config('RESEND_API_KEY', default=''),
+    }
 
-DEFAULT_FROM_EMAIL = config(
-    'DEFAULT_FROM_EMAIL',
-    default=EMAIL_HOST_USER
-)
+    DEFAULT_FROM_EMAIL = config(
+        'DEFAULT_FROM_EMAIL',
+        default='onboarding@resend.dev'
+    )
+
+else:
+    # Local development: Gmail SMTP
+    EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+    EMAIL_HOST = 'smtp.gmail.com'
+    EMAIL_PORT = 587
+    EMAIL_USE_TLS = True
+
+    EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
+    EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
+
+    DEFAULT_FROM_EMAIL = config(
+        'DEFAULT_FROM_EMAIL',
+        default=EMAIL_HOST_USER
+    )
 
 LOGIN_URL = '/accounts/login/'
 LOGIN_REDIRECT_URL = '/payment/'
