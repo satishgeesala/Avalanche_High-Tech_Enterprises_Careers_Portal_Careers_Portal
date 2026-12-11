@@ -207,18 +207,11 @@ RAZORPAY_WEBHOOK_SECRET = config(
 # Email configuration
 
 if os.getenv('RENDER'):
-    # Production: Resend API (HTTPS)
-    EMAIL_BACKEND = 'anymail.backends.resend.EmailBackend'
-
-    ANYMAIL = {
-        'RESEND_API_KEY': config('RESEND_API_KEY', default=''),
-    }
-
+    EMAIL_BACKEND = 'jobs.gmail_backend.GmailAPIEmailBackend'
     DEFAULT_FROM_EMAIL = config(
         'DEFAULT_FROM_EMAIL',
-        default='onboarding@resend.dev'
+        default='satish25geesala@gmail.com'
     )
-
 else:
     # Local development: Gmail SMTP
     EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
