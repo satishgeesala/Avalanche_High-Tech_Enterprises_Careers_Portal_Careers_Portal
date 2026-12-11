@@ -1,10 +1,12 @@
+import logging
 
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.utils.html import format_html
 from django.urls import reverse
 
-from .models import Job, Application
+from .models import Job, Application, Payment
 
+logger = logging.getLogger(__name__)
 
 @admin.register(Job)
 class JobAdmin(admin.ModelAdmin):
@@ -76,3 +78,100 @@ class ApplicationAdmin(admin.ModelAdmin):
             )
 
         return "No resume"
+
+@admin.register(Payment)
+class PaymentAdmin(admin.ModelAdmin):
+    list_display = (
+        'id',
+        'user',
+        'plan_name',
+        'amount',
+        'currency',
+        'status',
+        'documents_email_sent',
+        'created_at',
+    )
+
+    list_filter = (
+        'status',
+        'documents_email_sent',
+        'created_at',
+    )
+
+    search_fields = (
+        'user__email',
+        'razorpay_order_id',
+        'razorpay_payment_id',
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    readonly_fields = (
+        'user',
+        'plan_id',
+        'plan_name',
+        'job_credits',
+        'razorpay_order_id',
+        'razorpay_payment_id',
+        'amount',
+        'currency',
+        'status',
+        'invoice_file',
+        'receipt_file',
+        'documents_email_sent',
+        'documents_email_processing',
+        'documents_email_started_at',
+        'created_at',
+        'updated_at',
+        'credits_awarded',
+        'failure_reason',
+        'payment_details',
+    )
+
+    actions = ['retry_payment_documents_email']
+
+    @admin.action(description="Retry invoice and receipt email")
+    def retry_payment_documents_email(self, request, queryset):
+        from .payment_emails import send_payment_documents
+
+        success_count = 0
+        skipped_count = 0
+
+        for payment in queryset:
+            if payment.status != "captured":
+                skipped_count += 1
+                continue
+
+            if payment.documents_email_sent:
+                skipped_count += 1
+                continue
+
+            try:
+                if send_payment_documents(payment.pk):
+                    success_count += 1
+                else:
+                    skipped_count += 1
+            except Exception:
+                logger.exception(
+                    "Admin retry failed for payment %s",
+                    payment.pk,
+                )
+                skipped_count += 1
+
+        if success_count:
+            self.message_user(
+                request,
+                f"Document email sent for {success_count} payment(s).",
+                messages.SUCCESS,
+            )
+
+        if skipped_count:
+            self.message_user(
+                request,
+                f"{skipped_count} payment(s) skipped or failed. Check Render logs.",
+                messages.WARNING,
+            )
