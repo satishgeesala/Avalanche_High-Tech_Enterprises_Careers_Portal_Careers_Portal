@@ -60,7 +60,6 @@ INSTALLED_APPS = [
     'django.contrib.sitemaps',
     'cloudinary_storage',
     'cloudinary',
-    'anymail',
     'jobs',
 ]
 
