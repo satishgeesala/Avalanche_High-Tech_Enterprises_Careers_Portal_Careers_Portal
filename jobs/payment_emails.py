@@ -17,18 +17,10 @@ PROCESSING_TIMEOUT_MINUTES = 10
 
 
 def send_payment_documents(payment_id):
-    """
-    Generate and email invoice and receipt PDFs once
-    after a payment is captured.
-    """
-
     from .models import Payment
 
-    # Claim the email task using a short database transaction.
     with transaction.atomic():
-        payment = Payment.objects.select_for_update().get(
-            pk=payment_id
-        )
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
 
         if payment.status != "captured":
             return False
@@ -37,13 +29,9 @@ def send_payment_documents(payment_id):
             return True
 
         if not payment.user.email:
-            logger.warning(
-                "No email address for payment %s",
-                payment_id
-            )
+            logger.warning("No email address for payment %s", payment_id)
             return False
 
-        # Recover an abandoned task after a timeout.
         if payment.documents_email_processing:
             started = payment.documents_email_started_at
 
@@ -62,11 +50,10 @@ def send_payment_documents(payment_id):
             "documents_email_started_at",
         ])
 
-    # Generate and save documents outside the payment lock.
     try:
         payment = Payment.objects.get(pk=payment_id)
 
-        generate_payment_documents(payment)
+        documents = generate_payment_documents(payment)
 
         email = EmailMessage(
             subject=f"Payment receipt - {payment.razorpay_order_id}",
@@ -78,8 +65,7 @@ def send_payment_documents(payment_id):
                 f"Amount paid: {payment.currency} "
                 f"{payment.amount / 100:.2f}\n"
                 f"Razorpay Order ID: {payment.razorpay_order_id}\n"
-                f"Razorpay Payment ID: "
-                f"{payment.razorpay_payment_id}\n\n"
+                f"Razorpay Payment ID: {payment.razorpay_payment_id}\n\n"
                 "Your invoice and payment receipt are attached.\n\n"
                 "Thank you for choosing Careers Portal."
             ),
@@ -87,20 +73,17 @@ def send_payment_documents(payment_id):
             to=[payment.user.email],
         )
 
-        for document_field, filename in [
-            (payment.invoice_file, "invoice.pdf"),
-            (payment.receipt_file, "payment_receipt.pdf"),
-        ]:
-            if document_field:
-                document_field.open("rb")
-                try:
-                    email.attach(
-                        filename,
-                        document_field.read(),
-                        "application/pdf"
-                    )
-                finally:
-                    document_field.close()
+        email.attach(
+            "invoice.pdf",
+            documents["invoice"],
+            "application/pdf"
+        )
+
+        email.attach(
+            "payment_receipt.pdf",
+            documents["receipt"],
+            "application/pdf"
+        )
 
         for attempt in range(1, MAX_EMAIL_ATTEMPTS + 1):
             try:
@@ -149,9 +132,7 @@ def send_payment_documents(payment_id):
 
     finally:
         with transaction.atomic():
-            payment = Payment.objects.select_for_update().get(
-                pk=payment_id
-            )
+            payment = Payment.objects.select_for_update().get(pk=payment_id)
 
             if not payment.documents_email_sent:
                 payment.documents_email_processing = False
@@ -164,10 +145,6 @@ def send_payment_documents(payment_id):
 
 
 def schedule_payment_documents(payment_id):
-    """
-    Schedule document delivery after the payment transaction commits.
-    """
-
     transaction.on_commit(
         lambda: send_payment_documents(payment_id)
     )

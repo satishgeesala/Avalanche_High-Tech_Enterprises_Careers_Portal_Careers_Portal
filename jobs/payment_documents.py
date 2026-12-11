@@ -220,37 +220,42 @@ def generate_pdf(payment, document_type):
     return ContentFile(buffer.getvalue(), name=filename)
 
 
+
 def generate_payment_documents(payment):
     """
-    Generate and save invoice and receipt PDFs.
-
-    Existing documents are not regenerated.
+    Generate invoice and receipt PDFs.
+    Return PDF bytes for email attachments.
     """
-
     if payment.status != "captured":
         raise ValueError(
             "Cannot generate documents for an unconfirmed payment."
         )
 
-    if not payment.invoice_file:
-        invoice = generate_pdf(payment, "invoice")
-        payment.invoice_file.save(
-            invoice.name,
-            invoice,
-            save=False
-        )
+    documents = {}
 
-    if not payment.receipt_file:
-        receipt = generate_pdf(payment, "receipt")
-        payment.receipt_file.save(
-            receipt.name,
-            receipt,
-            save=False
-        )
+    for document_type, field_name in [
+        ("invoice", "invoice_file"),
+        ("receipt", "receipt_file"),
+    ]:
+        pdf_file = generate_pdf(payment, document_type)
+
+        # Read bytes before saving, because storage may consume the stream.
+        pdf_bytes = pdf_file.read()
+        documents[document_type] = pdf_bytes
+
+        document_field = getattr(payment, field_name)
+
+        # Save only when the document does not already exist.
+        if not document_field:
+            document_field.save(
+                pdf_file.name,
+                ContentFile(pdf_bytes),
+                save=False,
+            )
 
     payment.save(update_fields=[
         "invoice_file",
         "receipt_file",
     ])
 
-    return payment
+    return documents
